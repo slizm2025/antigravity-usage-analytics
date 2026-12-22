@@ -90,6 +90,55 @@ function extractFallbackTitle(content) {
   return raw.length > 72 ? `${raw.slice(0, 72)}…` : raw;
 }
 
+function parseDurationToMs(str) {
+  if (!str) return 0;
+  let totalMs = 0;
+  const regex = /(\d+)\s*(d|h|m|s)/gi;
+  let m;
+  while ((m = regex.exec(str)) !== null) {
+    const val = Number(m[1]) || 0;
+    const unit = m[2].toLowerCase();
+    if (unit === 'd') totalMs += val * 86400_000;
+    else if (unit === 'h') totalMs += val * 3600_000;
+    else if (unit === 'm') totalMs += val * 60_000;
+    else if (unit === 's') totalMs += val * 1000;
+  }
+  return totalMs;
+}
+
+function parseQuotaEvent(obj, conversationId, fallbackTs) {
+  const errStr = typeof obj.error === 'string' ? obj.error : '';
+  if (!errStr) return null;
+  const low = errStr.toLowerCase();
+  const isQuotaError =
+    low.includes('quota')
+    || low.includes('resource_exhausted')
+    || low.includes('resourceexhausted')
+    || low.includes('exhausted your capacity');
+  if (!isQuotaError) return null;
+
+  const createdMs = obj.created_at ? Date.parse(obj.created_at) : fallbackTs;
+  const eventTs = Number.isFinite(createdMs) ? createdMs : fallbackTs;
+
+  const durMatch = errStr.match(/(?:reset after|resets in)\s+((?:\d+\s*d)?(?:\d+\s*h)?(?:\d+\s*m)?(?:\d+\s*s)?)/i);
+  const durationMs = durMatch ? parseDurationToMs(durMatch[1]) : 0;
+  const resetAtTs = durationMs > 0 ? eventTs + durationMs : null;
+  const scope = low.includes('image generation') ? 'image' : 'model';
+
+  return {
+    conversationId,
+    eventTs,
+    eventAt: new Date(eventTs).toISOString(),
+    durationMs,
+    durationText: durMatch ? durMatch[1].trim() : '',
+    resetAtTs,
+    resetAt: resetAtTs ? new Date(resetAtTs).toISOString() : null,
+    scope,
+    type: obj.type || 'ERROR',
+    message: errStr.length > 180 ? `${errStr.slice(0, 180)}…` : errStr,
+  };
+}
+
 function parseTranscriptFile(conversationId, filePath) {
   let stat;
   try {
@@ -104,6 +153,7 @@ function parseTranscriptFile(conversationId, filePath) {
   }
 
   const steps = [];
+  const quotaEvents = [];
   let fallbackTitle = '';
   let lastSeenModel = '';
 
@@ -127,6 +177,11 @@ function parseTranscriptFile(conversationId, filePath) {
 
     if (!fallbackTitle && obj.type === 'USER_INPUT' && obj.content) {
       fallbackTitle = extractFallbackTitle(obj.content);
+    }
+
+    if (obj.error) {
+      const qEvent = parseQuotaEvent(obj, conversationId, stat.mtimeMs);
+      if (qEvent) quotaEvents.push(qEvent);
     }
 
     const hasTokens =
@@ -174,6 +229,7 @@ function parseTranscriptFile(conversationId, filePath) {
     fallbackTitle,
     mtimeMs: stat.mtimeMs,
     steps,
+    quotaEvents,
   };
 
   transcriptCache.set(filePath, {
@@ -189,16 +245,17 @@ export function scanAllTranscripts(antigravityDir = DEFAULT_ANTIGRAVITY_DIR) {
   const brainDir = path.join(antigravityDir, 'brain');
   const summaries = readConversationSummaries(antigravityDir);
   const conversations = [];
+  const quotaEvents = [];
 
   if (!fs.existsSync(brainDir)) {
-    return { conversations, scannedAt: new Date().toISOString(), antigravityDir };
+    return { conversations, quotaEvents, scannedAt: new Date().toISOString(), antigravityDir };
   }
 
   let entries = [];
   try {
     entries = fs.readdirSync(brainDir, { withFileTypes: true });
   } catch {
-    return { conversations, scannedAt: new Date().toISOString(), antigravityDir };
+    return { conversations, quotaEvents, scannedAt: new Date().toISOString(), antigravityDir };
   }
 
   const livePaths = new Set();
@@ -217,7 +274,11 @@ export function scanAllTranscripts(antigravityDir = DEFAULT_ANTIGRAVITY_DIR) {
     livePaths.add(transcriptPath);
 
     const parsed = parseTranscriptFile(conversationId, transcriptPath);
-    if (!parsed || parsed.steps.length === 0) continue;
+    if (!parsed) continue;
+    if (parsed.quotaEvents?.length) {
+      quotaEvents.push(...parsed.quotaEvents);
+    }
+    if (parsed.steps.length === 0) continue;
 
     const meta = summaries.get(conversationId);
     const title = meta?.title || parsed.fallbackTitle || `Conversation ${conversationId.slice(0, 8)}`;
@@ -239,7 +300,9 @@ export function scanAllTranscripts(antigravityDir = DEFAULT_ANTIGRAVITY_DIR) {
     if (!livePaths.has(key)) transcriptCache.delete(key);
   }
 
-  return { conversations, scannedAt: new Date().toISOString(), antigravityDir };
+  quotaEvents.sort((a, b) => b.eventTs - a.eventTs);
+
+  return { conversations, quotaEvents, scannedAt: new Date().toISOString(), antigravityDir };
 }
 
 function getRangeBounds(range, startDate, endDate) {

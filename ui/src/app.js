@@ -10,10 +10,18 @@ const state = {
   data: null,
   loading: true,
   error: null,
-  tab: 'overview', // overview | models | conversations | pricing
+  tab: 'overview', // overview | quota | models | conversations | pricing
   chartMode: 'tokens', // tokens | cost | hitRate
   modelView: 'family', // family | variant
   modelSort: { key: 'costUsd', dir: 'desc' },
+  quotaShareMetric: 'costShare', // costShare | tokenShare | billedTokenShare | callShare
+  quotaModelView: 'family', // family | variant
+  quotaConfirmReset: false,
+  quotaResetNote: '',
+  quotaShowSettings: false,
+  quotaShowEvents: false,
+  quotaDraft: null,
+  quotaBusy: false,
   filters: {
     range: '30d',
     startDate: null,
@@ -192,6 +200,71 @@ function providerDotColor(name) {
   return 'var(--ink-muted)';
 }
 
+function fmtDuration(ms) {
+  const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d} 天 ${h} 小时`;
+  if (h > 0) return `${h} 小时 ${m} 分钟`;
+  return `${m} 分钟`;
+}
+
+function toDatetimeLocalValue(iso) {
+  const d = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const QUOTA_PALETTE = [
+  'var(--cobalt)',
+  'var(--jade)',
+  'var(--iris)',
+  'var(--amber)',
+  'var(--rose)',
+  '#06b6d4',
+  '#8b5cf6',
+  '#64748b',
+];
+
+function quotaModelColor(idx, name) {
+  if (idx < QUOTA_PALETTE.length) return QUOTA_PALETTE[idx];
+  return providerDotColor(name);
+}
+
+function resetModeLabel(mode) {
+  switch (mode) {
+    case '5h': return '每 5 小时自动重置';
+    case '24h': return '每 24 小时自动重置';
+    case '7d': return '每周自动重置';
+    case '30d': return '每 30 天自动重置';
+    default: return '手动重置模式';
+  }
+}
+
+function triggerLabel(trigger) {
+  if (trigger === 'schedule') return { text: '定时自动重置', cls: 'pill-cobalt' };
+  if (trigger === 'auto_429') return { text: '429 日志检测重置', cls: 'pill-amber' };
+  return { text: '手动重置', cls: 'pill-neutral' };
+}
+
+function syncQuotaDraftFromData(data) {
+  const cfg = data?.quota?.config;
+  if (!cfg) return;
+  state.quotaDraft = {
+    label: cfg.label || '当前订阅周期',
+    resetMode: cfg.resetMode || 'manual',
+    autoDetectQuotaReset: cfg.autoDetectQuotaReset !== false,
+    includeSubagents: cfg.includeSubagents !== false,
+    budgetType: cfg.budgetType || 'none',
+    budgetValue: cfg.budgetType === 'tokens'
+      ? Number((cfg.budgetValue / 1e6).toFixed(2))
+      : Number(cfg.budgetValue || 0),
+    cycleStartLocal: toDatetimeLocalValue(cfg.cycleStartAt),
+  };
+}
+
 function esc(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -243,7 +316,100 @@ function applyIncomingData(payload) {
     }
   }
   syncPricingDraftFromData(payload);
+  syncQuotaDraftFromData(payload);
   render();
+}
+
+async function performQuotaReset({ archivePrevious = true, newStartAt = undefined, note = undefined } = {}) {
+  if (state.quotaBusy) return;
+  state.quotaBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_reset_quota',
+      arguments: {
+        archivePrevious,
+        ...(newStartAt ? { newStartAt } : {}),
+        ...(note ? { note } : {}),
+      },
+    });
+    state.quotaBusy = false;
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Reset failed');
+    if (state.data && res.structuredContent?.quota) {
+      state.data.quota = res.structuredContent.quota;
+      syncQuotaDraftFromData(state.data);
+    }
+    state.quotaConfirmReset = false;
+    state.quotaResetNote = '';
+    showToast(archivePrevious ? '额度统计已清零，上轮周期已归档' : '额度统计已清零');
+  } catch (err) {
+    state.quotaBusy = false;
+    showToast(`重置失败：${err?.message || err}`);
+    render();
+  }
+}
+
+async function saveQuotaConfigDraft() {
+  if (!state.quotaDraft || state.quotaBusy) return;
+  state.quotaBusy = true;
+  render();
+
+  const d = state.quotaDraft;
+  const parsedStart = d.cycleStartLocal ? new Date(d.cycleStartLocal) : null;
+  const cycleStartAt = parsedStart && !Number.isNaN(parsedStart.getTime())
+    ? parsedStart.toISOString()
+    : undefined;
+  const rawBudget = Number(d.budgetValue) || 0;
+  const budgetValue = d.budgetType === 'tokens' ? Math.round(rawBudget * 1e6) : rawBudget;
+
+  try {
+    const res = await app.callServerTool({
+      name: 'app_update_quota_config',
+      arguments: {
+        label: d.label,
+        resetMode: d.resetMode,
+        autoDetectQuotaReset: d.autoDetectQuotaReset,
+        includeSubagents: d.includeSubagents,
+        budgetType: d.budgetType,
+        budgetValue,
+        ...(cycleStartAt ? { cycleStartAt } : {}),
+      },
+    });
+    state.quotaBusy = false;
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Update failed');
+    if (state.data && res.structuredContent?.quota) {
+      state.data.quota = res.structuredContent.quota;
+      syncQuotaDraftFromData(state.data);
+    }
+    state.quotaShowSettings = false;
+    showToast('订阅额度周期设置已更新');
+  } catch (err) {
+    state.quotaBusy = false;
+    showToast(`保存失败：${err?.message || err}`);
+    render();
+  }
+}
+
+async function deleteQuotaHistory(id) {
+  if (state.quotaBusy) return;
+  state.quotaBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_delete_quota_history',
+      arguments: { id },
+    });
+    state.quotaBusy = false;
+    if (res?.isError) throw new Error(res.content?.[0]?.text || 'Delete failed');
+    if (state.data && res.structuredContent?.quota) {
+      state.data.quota = res.structuredContent.quota;
+    }
+    showToast(id === '__ALL__' ? '已清空历史周期记录' : '已删除该历史周期');
+  } catch (err) {
+    state.quotaBusy = false;
+    showToast(`删除失败：${err?.message || err}`);
+    render();
+  }
 }
 
 async function fetchAnalytics(overrideFilters = {}) {
@@ -1064,6 +1230,481 @@ function renderOverview(data) {
   `;
 }
 
+// Subscription Quota View
+function renderQuota(data) {
+  const q = data.quota;
+  const p = data.pricing;
+  if (!q) {
+    return `<div class="card empty-state">未获取到订阅额度数据，请点击右上角刷新重试</div>`;
+  }
+
+  const s = q.summary;
+  const cfg = q.config;
+  const cyc = q.cycle;
+  const draft = state.quotaDraft || {
+    label: cfg.label,
+    resetMode: cfg.resetMode,
+    autoDetectQuotaReset: cfg.autoDetectQuotaReset,
+    includeSubagents: cfg.includeSubagents,
+    budgetType: cfg.budgetType,
+    budgetValue: 0,
+    cycleStartLocal: toDatetimeLocalValue(cfg.cycleStartAt),
+  };
+
+  const totalTok = Math.max(s.totalTokens, 1);
+  const wCache = (s.cacheReadTokens / totalTok) * 100;
+  const wIn = (s.inputTokens / totalTok) * 100;
+  const wOut = (s.outputTokens / totalTok) * 100;
+
+  const isFamily = state.quotaModelView === 'family';
+  const metricKey = state.quotaShareMetric;
+  const modelList = [...(isFamily ? q.byModel : q.byModelVariant)].sort(
+    (a, b) => (Number(b[metricKey]) || 0) - (Number(a[metricKey]) || 0)
+  );
+
+  const metricMeta = {
+    costShare: { label: '按等效消费占比', sub: '反映重模型（Neon / Opus 等）对额度的实际权重' },
+    tokenShare: { label: '按总 Token 占比', sub: '含缓存读取在内的总吞吐占比' },
+    billedTokenShare: { label: '按新输入+输出占比', sub: '排除低成本缓存读取，聚焦新增计算量' },
+    callShare: { label: '按调用次数占比', sub: '按模型请求步数统计占比' },
+  }[metricKey];
+
+  let budgetHtml = '';
+  if (cfg.budgetType !== 'none' && cfg.budgetValue > 0 && cyc.budgetUsageRatio !== null) {
+    const pct = Math.min(100, cyc.budgetUsageRatio * 100);
+    const over = cyc.budgetUsageRatio >= 1;
+    const warn = cyc.budgetUsageRatio >= 0.8;
+    const barColor = over ? 'var(--rose)' : warn ? 'var(--amber)' : 'var(--cobalt)';
+    const usedLabel = cfg.budgetType === 'tokens' ? fmtTokens(s.totalTokens) : fmtMoney(s.totalCostUsd, p);
+    const maxLabel = cfg.budgetType === 'tokens' ? fmtTokens(cfg.budgetValue) : fmtMoney(cfg.budgetValue, p);
+    budgetHtml = `
+      <div class="quota-budget-row num-tabular">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:12px">
+          <span style="font-weight:600;color:var(--ink-primary)">参考额度进度</span>
+          <span>
+            <strong style="color:${barColor}">${(cyc.budgetUsageRatio * 100).toFixed(1)}%</strong>
+            <span class="muted">（${usedLabel} / ${maxLabel}）</span>
+          </span>
+        </div>
+        <div class="rank-track" style="height:7px">
+          <div class="rank-fill" style="width:${pct.toFixed(1)}%;background:${barColor}"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  const activeEv = q.activeCountdownEvent;
+  const recentModelEvents = (q.detectedEvents || []).filter((e) => e.scope === 'model');
+  const recentAllEvents = q.detectedEvents || [];
+  const detectHtml = activeEv
+    ? `
+      <div class="quota-detect-strip alert">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="pill pill-amber">检测到 429 模型限额</span>
+          <span>日志记录于 ${fmtTimeShort(activeEv.eventAt)} 触发额度上限，预计 <strong>${fmtTimeShort(activeEv.resetAt)}</strong> 自动重置（${esc(activeEv.durationText)}）</span>
+        </div>
+        <button class="btn" data-align-reset="${esc(activeEv.resetAt)}" ${state.quotaBusy ? 'disabled' : ''}>按该时间对齐</button>
+      </div>
+    `
+    : `
+      <div class="quota-detect-strip">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="pill ${cfg.autoDetectQuotaReset ? 'pill-jade' : 'pill-neutral'}">${cfg.autoDetectQuotaReset ? '429 日志监测已开启' : '429 日志监测已关闭'}</span>
+          <span>Antigravity 不在本地保存官方剩余百分比，但触发 429 限额时可自动解析重置时间点；平时可随时手动重置或使用定时周期。</span>
+        </div>
+        ${
+          recentAllEvents.length > 0
+            ? `<button class="btn btn-ghost" id="btn-toggle-quota-events">${state.quotaShowEvents ? '收起日志记录' : `查看 ${recentAllEvents.length} 条历史 429 记录`}</button>`
+            : ''
+        }
+      </div>
+    `;
+
+  const eventsListHtml = state.quotaShowEvents && recentAllEvents.length > 0
+    ? `
+      <div style="padding:12px 22px;border-top:1px solid var(--hairline-subtle);background:var(--surface-card)">
+        <div style="font-size:11.5px;font-weight:600;color:var(--ink-secondary);margin-bottom:8px">本地日志中扫描到的最近限额重置记录（${recentModelEvents.length} 条模型限额 / ${recentAllEvents.length - recentModelEvents.length} 条生图限额）</div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          ${recentAllEvents
+            .map(
+              (ev) => `
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;padding:7px 10px;border-radius:8px;background:var(--surface-well)">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span class="pill ${ev.scope === 'model' ? 'pill-cobalt' : 'pill-neutral'}">${ev.scope === 'model' ? '模型额度' : '生图额度'}</span>
+                  <span class="mono muted">${fmtTimeShort(ev.eventAt)}</span>
+                  <span>${ev.resetAt ? `预计重置于 <strong>${fmtTimeShort(ev.resetAt)}</strong> (${esc(ev.durationText)})` : esc(ev.message.slice(0, 72))}</span>
+                </div>
+                ${
+                  ev.resetAt
+                    ? `<button class="quick-time-btn" data-align-reset="${esc(ev.resetAt)}">设为统计起点</button>`
+                    : ''
+                }
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+    `
+    : '';
+
+  const settingsPanelHtml = state.quotaShowSettings
+    ? `
+      <div class="card quota-settings-panel">
+        <div class="section-head">
+          <div>
+            <div class="section-title">订阅周期设置与起点校准</div>
+            <div class="section-hint">调整后即时生效；修改起点不会产生额外归档，想保留本轮请直接点「重置额度」</div>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-ghost" id="btn-cancel-quota-cfg">取消</button>
+            <button class="btn btn-primary" id="btn-save-quota-cfg" ${state.quotaBusy ? 'disabled' : ''}>${state.quotaBusy ? '保存中…' : '应用设置'}</button>
+          </div>
+        </div>
+
+        <div class="quota-form-grid">
+          <div class="field">
+            <label>周期名称</label>
+            <input type="text" id="q-label" value="${esc(draft.label)}" placeholder="例如：AI Pro 5小时周期"/>
+          </div>
+
+          <div class="field">
+            <label>重置方式 / 定时周期</label>
+            <select id="q-reset-mode">
+              <option value="manual" ${draft.resetMode === 'manual' ? 'selected' : ''}>手动重置（仅点击时清零）</option>
+              <option value="5h" ${draft.resetMode === '5h' ? 'selected' : ''}>每 5 小时自动重置（AI Pro/Ultra 窗口）</option>
+              <option value="24h" ${draft.resetMode === '24h' ? 'selected' : ''}>每 24 小时自动重置</option>
+              <option value="7d" ${draft.resetMode === '7d' ? 'selected' : ''}>每周（7 天）自动重置</option>
+              <option value="30d" ${draft.resetMode === '30d' ? 'selected' : ''}>每月（30 天）自动重置</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label>校准当前周期起点</label>
+            <input type="datetime-local" id="q-start-local" value="${esc(draft.cycleStartLocal)}"/>
+            <div class="quick-time-row">
+              <button class="quick-time-btn" data-quick-start="now">此刻</button>
+              <button class="quick-time-btn" data-quick-start="5h">5小时前</button>
+              <button class="quick-time-btn" data-quick-start="today">今天 00:00</button>
+              <button class="quick-time-btn" data-quick-start="week">本周一</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>参考额度上限（可选）</label>
+            <div style="display:flex;gap:6px">
+              <select id="q-budget-type" style="flex:1">
+                <option value="none" ${draft.budgetType === 'none' ? 'selected' : ''}>不设上限</option>
+                <option value="tokens" ${draft.budgetType === 'tokens' ? 'selected' : ''}>按总 Token (M)</option>
+                <option value="costUsd" ${draft.budgetType === 'costUsd' ? 'selected' : ''}>按等效消费 (USD)</option>
+              </select>
+              ${
+                draft.budgetType !== 'none'
+                  ? `<input type="number" step="1" min="0" id="q-budget-val" value="${draft.budgetValue}" style="width:92px" placeholder="${draft.budgetType === 'tokens' ? '如 100' : '如 20'}"/>`
+                  : ''
+              }
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:14px">
+          <label class="toggle-chip">
+            <input type="checkbox" id="q-auto-429" ${draft.autoDetectQuotaReset ? 'checked' : ''}/>
+            <span>自动跟随 429 模型额度重置时间</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="q-include-subagents" ${draft.includeSubagents ? 'checked' : ''}/>
+            <span>统计计入子代理 (Subagent) 消耗</span>
+          </label>
+        </div>
+      </div>
+    `
+    : '';
+
+  return `
+    <!-- Quota Cycle Hero -->
+    <div class="card quota-hero">
+      <div class="quota-hero-head">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span style="font-size:15.5px;font-weight:650;letter-spacing:-0.015em">${esc(cfg.label)}</span>
+            <span class="pill ${cfg.resetMode === 'manual' ? 'pill-neutral' : 'pill-cobalt'}">${resetModeLabel(cfg.resetMode)}</span>
+            ${!cfg.includeSubagents ? '<span class="tag">不含子代理</span>' : ''}
+          </div>
+          <div class="quota-cycle-meta num-tabular">
+            <span>起点：<strong>${fmtTimeShort(cyc.startAt)}</strong></span>
+            <span>·</span>
+            <span>已累计运行 <strong>${fmtDuration(cyc.elapsedMs)}</strong></span>
+            ${
+              cyc.nextAutoResetAt
+                ? `<span>·</span><span style="color:var(--cobalt)">距下次自动重置 <strong>${fmtDuration(cyc.remainingMs)}</strong>（${fmtTimeShort(cyc.nextAutoResetAt)}）</span>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="quota-actions">
+          <button class="btn" id="btn-toggle-quota-settings">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            ${state.quotaShowSettings ? '收起设置' : '周期设置'}
+          </button>
+          <button class="btn btn-reset-quota" id="btn-open-quota-reset" ${state.quotaBusy ? 'disabled' : ''}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+            重置额度
+          </button>
+        </div>
+      </div>
+
+      ${
+        state.quotaConfirmReset
+          ? `
+            <div class="reset-confirm-bar">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:1">
+                <strong style="color:var(--rose)">确认立即重置额度统计？</strong>
+                <input type="text" id="q-reset-note" value="${esc(state.quotaResetNote)}" placeholder="可选备注（如：Pro 5h 触顶归档）" style="width:220px;background:var(--surface-card)"/>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-primary" id="btn-confirm-reset-archive" ${state.quotaBusy ? 'disabled' : ''}>归档并清零</button>
+                <button class="btn" id="btn-confirm-reset-plain" ${state.quotaBusy ? 'disabled' : ''}>仅清零</button>
+                <button class="btn btn-ghost" id="btn-cancel-reset">取消</button>
+              </div>
+            </div>
+          `
+          : ''
+      }
+
+      ${budgetHtml}
+
+      <div class="quota-kpi-band num-tabular">
+        <div class="quota-kpi-cell">
+          <div class="eyebrow">本周期累计 Token</div>
+          <div class="quota-big-num">${fmtTokens(s.totalTokens)}</div>
+          <div class="cost-ribbon" title="绿=缓存读取 · 蓝=未命中新输入 · 紫=输出含思考">
+            <span style="width:${wCache.toFixed(1)}%;background:var(--jade)"></span>
+            <span style="width:${wIn.toFixed(1)}%;background:var(--cobalt)"></span>
+            <span style="width:${wOut.toFixed(1)}%;background:var(--iris)"></span>
+          </div>
+          <div class="cost-breakdown-row" style="gap:10px;font-size:11.5px">
+            <span class="dot-metric"><i style="background:var(--cobalt)"></i>新输入 <strong>${fmtTokens(s.inputTokens)}</strong></span>
+            <span class="dot-metric"><i style="background:var(--jade)"></i>缓存 <strong>${fmtTokens(s.cacheReadTokens)}</strong></span>
+            <span class="dot-metric"><i style="background:var(--iris)"></i>输出 <strong>${fmtTokens(s.outputTokens)}</strong></span>
+          </div>
+        </div>
+
+        <div class="quota-kpi-cell">
+          <div class="eyebrow">周期等效消耗 (${p.currency})</div>
+          <div class="quota-big-num">${fmtMoney(s.totalCostUsd, p)}</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px">
+            <span class="pill pill-jade">缓存省 ${fmtMoney(s.cacheSavingsUsd, p)}</span>
+            <span class="muted">无缓存原价 ${fmtMoney(s.noCacheCostUsd, p)}</span>
+          </div>
+          <div class="muted" style="font-size:11.5px">
+            非缓存计算量（新输入+输出）：<strong style="color:var(--ink-primary)">${fmtTokens(s.billedTokens)}</strong>
+          </div>
+        </div>
+
+        <div class="quota-kpi-cell">
+          <div class="eyebrow">周期活跃与命中效率</div>
+          <div class="quota-big-num" style="color:${s.calls > 0 ? hitColor(s.cacheHitRate) : 'var(--ink-muted)'}">
+            ${s.calls > 0 ? fmtPct(s.cacheHitRate) : '0.0%'}
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px">
+            <span class="pill ${s.calls > 0 ? hitPillClass(s.cacheHitRate) : 'pill-neutral'}">${s.calls > 0 ? hitGradeLabel(s.cacheHitRate) : '等待新调用'}</span>
+          </div>
+          <div class="muted" style="font-size:11.5px">
+            已累计 <strong style="color:var(--ink-primary)">${fmtExact(s.calls)}</strong> 次模型调用 · <strong style="color:var(--ink-primary)">${fmtExact(s.conversations)}</strong> 个会话
+          </div>
+        </div>
+      </div>
+
+      ${detectHtml}
+      ${eventsListHtml}
+    </div>
+
+    ${settingsPanelHtml}
+
+    <!-- Per-Model Share & Consumption Card -->
+    <div class="card share-ribbon-card">
+      <div class="section-head">
+        <div>
+          <div class="section-title">本周期各模型占比与消耗详情</div>
+          <div class="section-hint">${esc(metricMeta.sub)}</div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <select id="q-share-metric" aria-label="占比维度">
+            <option value="costShare" ${metricKey === 'costShare' ? 'selected' : ''}>按等效消费占比</option>
+            <option value="tokenShare" ${metricKey === 'tokenShare' ? 'selected' : ''}>按总 Token 占比</option>
+            <option value="billedTokenShare" ${metricKey === 'billedTokenShare' ? 'selected' : ''}>按新输入+输出占比</option>
+            <option value="callShare" ${metricKey === 'callShare' ? 'selected' : ''}>按调用次数占比</option>
+          </select>
+          <div class="segmented">
+            <button class="seg-btn ${isFamily ? 'active' : ''}" data-quota-model-view="family">模型系列</button>
+            <button class="seg-btn ${!isFamily ? 'active' : ''}" data-quota-model-view="variant">具体档位</button>
+          </div>
+        </div>
+      </div>
+
+      ${
+        modelList.length > 0
+          ? `
+            <div class="share-ribbon" title="${esc(metricMeta.label)}">
+              ${modelList
+                .map((m, idx) => {
+                  const pct = (Number(m[metricKey]) || 0) * 100;
+                  if (pct <= 0) return '';
+                  return `<span style="width:${pct.toFixed(2)}%;background:${quotaModelColor(idx, m.family)}" title="${esc(m.displayName)}: ${pct.toFixed(1)}%"></span>`;
+                })
+                .join('')}
+            </div>
+
+            <div class="share-legend num-tabular">
+              ${modelList
+                .map((m, idx) => {
+                  const pct = (Number(m[metricKey]) || 0) * 100;
+                  return `
+                    <span class="share-legend-item">
+                      <i class="legend-swatch" style="background:${quotaModelColor(idx, m.family)}"></i>
+                      <span>${esc(m.displayName)}</span>
+                      <strong>${pct.toFixed(1)}%</strong>
+                    </span>
+                  `;
+                })
+                .join('')}
+            </div>
+
+            <div class="table-wrap">
+              <table class="num-tabular">
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th class="num">${esc(metricMeta.label.replace('按', ''))}</th>
+                    <th class="num">调用次数</th>
+                    <th class="num">总 Token</th>
+                    <th class="num">新输入 / 缓存 / 输出</th>
+                    <th class="num">缓存命中率</th>
+                    <th class="num">等效消耗</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${modelList
+                    .map((m, idx) => {
+                      const share = Number(m[metricKey]) || 0;
+                      const color = quotaModelColor(idx, m.family);
+                      return `
+                        <tr>
+                          <td>
+                            <div style="display:flex;align-items:center;gap:8px">
+                              <span class="provider-dot" style="background:${color}"></span>
+                              <div>
+                                <div style="font-weight:600">${esc(m.displayName)}</div>
+                                <div class="muted mono" style="font-size:10.5px">${esc(isFamily ? m.family : m.model)}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td class="num">
+                            <span class="hit-inline">
+                              <span class="hit-bar" style="width:56px"><span style="width:${(share * 100).toFixed(1)}%;background:${color}"></span></span>
+                              <strong style="min-width:44px;text-align:right">${fmtPct(share)}</strong>
+                            </span>
+                          </td>
+                          <td class="num">${fmtExact(m.calls)} <span class="muted" style="font-size:11px">(${fmtPct(m.callShare, 0)})</span></td>
+                          <td class="num" style="font-weight:600">${fmtTokens(m.totalTokens)}</td>
+                          <td class="num" style="font-size:11.5px">
+                            <span style="color:var(--cobalt)">${fmtTokens(m.inputTokens)}</span>
+                            <span class="muted"> / </span>
+                            <span style="color:var(--jade)">${fmtTokens(m.cacheReadTokens)}</span>
+                            <span class="muted"> / </span>
+                            <span style="color:var(--iris)">${fmtTokens(m.outputTokens)}</span>
+                          </td>
+                          <td class="num" style="color:${hitColor(m.cacheHitRate)};font-weight:650">${fmtPct(m.cacheHitRate)}</td>
+                          <td class="num" style="font-weight:650">${fmtMoney(m.costUsd, p)}</td>
+                        </tr>
+                      `;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+          : `
+            <div class="empty-state">
+              本周期起点（${fmtTimeShort(cyc.startAt)}）以来暂无模型消耗，开始新对话后会自动累计显示各模型占比。
+            </div>
+          `
+      }
+    </div>
+
+    <!-- Archived Cycle History -->
+    <div class="card">
+      <div class="section-head">
+        <div>
+          <div class="section-title">历史重置周期归档 (${(q.history || []).length})</div>
+          <div class="section-hint">每次点击「重置额度」或自动重置后，上轮消耗与模型占比会自动保存在这里方便对比</div>
+        </div>
+        ${
+          (q.history || []).length > 0
+            ? `<button class="btn btn-ghost" id="btn-clear-quota-history" ${state.quotaBusy ? 'disabled' : ''}>清空归档</button>`
+            : ''
+        }
+      </div>
+
+      ${
+        (q.history || []).length > 0
+          ? `
+            <div class="history-list">
+              ${q.history
+                .map((h) => {
+                  const trig = triggerLabel(h.trigger);
+                  return `
+                    <div class="history-item">
+                      <div class="history-top">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          <span class="mono" style="font-weight:600;font-size:12px">${fmtTimeShort(h.startAt)} → ${fmtTimeShort(h.endAt)}</span>
+                          <span class="tag">${fmtDuration(h.durationMs)}</span>
+                          <span class="pill ${trig.cls}">${trig.text}</span>
+                          ${h.note ? `<span class="muted" style="font-size:11.5px">· ${esc(h.note)}</span>` : ''}
+                        </div>
+                        <button class="btn btn-ghost" data-delete-history="${esc(h.id)}" title="删除此归档" style="padding:2px 6px;font-size:11px">✕</button>
+                      </div>
+
+                      <div class="history-metrics num-tabular">
+                        <span>总 Token <strong>${fmtTokens(h.summary.totalTokens)}</strong></span>
+                        <span>等效消耗 <strong>${fmtMoney(h.summary.costUsd, p)}</strong></span>
+                        <span>命中率 <strong style="color:${hitColor(h.summary.cacheHitRate)}">${fmtPct(h.summary.cacheHitRate)}</strong></span>
+                        <span>调用 <strong>${fmtExact(h.summary.calls)}</strong> 次</span>
+                        <span>会话 <strong>${fmtExact(h.summary.conversations)}</strong> 个</span>
+                      </div>
+
+                      ${
+                        h.topModels?.length
+                          ? `
+                            <div class="history-models num-tabular">
+                              ${h.topModels
+                                .map(
+                                  (m, idx) => `
+                                  <span class="tag" style="gap:5px">
+                                    <i class="provider-dot" style="width:6px;height:6px;background:${quotaModelColor(idx, m.family)}"></i>
+                                    ${esc(m.displayName)} · ${fmtPct(m.costShare)} 消费 / ${fmtTokens(m.totalTokens)}
+                                  </span>
+                                `
+                                )
+                                .join('')}
+                            </div>
+                          `
+                          : ''
+                      }
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          `
+          : `<div class="empty-state" style="padding:26px 16px">暂无历史周期归档，点击上方「重置额度」后将自动记录每轮订阅周期的消耗快照。</div>`
+      }
+    </div>
+  `;
+}
+
 // Models View
 function renderModels(data) {
   const p = data.pricing;
@@ -1613,11 +2254,16 @@ function render() {
   const bodyHtml =
     state.tab === 'overview'
       ? renderOverview(data)
-      : state.tab === 'models'
-        ? renderModels(data)
-        : state.tab === 'conversations'
-          ? renderConversations(data)
-          : renderPricing();
+      : state.tab === 'quota'
+        ? renderQuota(data)
+        : state.tab === 'models'
+          ? renderModels(data)
+          : state.tab === 'conversations'
+            ? renderConversations(data)
+            : renderPricing();
+
+  const showGlobalRange = state.tab !== 'quota' && state.tab !== 'pricing';
+  const showFilterRail = state.tab === 'overview' || state.tab === 'models' || state.tab === 'conversations';
 
   root.innerHTML = `
     <div class="app-shell">
@@ -1639,20 +2285,26 @@ function render() {
         </div>
 
         <div class="topbar-actions">
-          <div class="segmented" role="group" aria-label="时间范围">
-            ${[
-              ['today', '今天'],
-              ['7d', '7天'],
-              ['30d', '30天'],
-              ['90d', '90天'],
-              ['all', '全部'],
-            ]
-              .map(
-                ([k, label]) =>
-                  `<button class="seg-btn ${activeTopRange === k ? 'active' : ''}" data-range="${k}">${label}</button>`
-              )
-              .join('')}
-          </div>
+          ${
+            showGlobalRange
+              ? `
+                <div class="segmented" role="group" aria-label="时间范围">
+                  ${[
+                    ['today', '今天'],
+                    ['7d', '7天'],
+                    ['30d', '30天'],
+                    ['90d', '90天'],
+                    ['all', '全部'],
+                  ]
+                    .map(
+                      ([k, label]) =>
+                        `<button class="seg-btn ${activeTopRange === k ? 'active' : ''}" data-range="${k}">${label}</button>`
+                    )
+                    .join('')}
+                </div>
+              `
+              : ''
+          }
           <button class="btn" id="btn-currency" title="一键切换显示货币">${currencyLabel}</button>
           <button class="btn" id="btn-refresh" ${state.loading ? 'disabled' : ''}>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
@@ -1665,6 +2317,7 @@ function render() {
         <div class="tabs" role="tablist">
           ${[
             ['overview', '总览', null],
+            ['quota', '订阅额度', data.quota?.summary?.calls ?? null],
             ['models', '模型明细', data.byModel.length],
             ['conversations', '会话追踪', data.conversations.length],
             ['pricing', '计费配置', null],
@@ -1679,28 +2332,34 @@ function render() {
             .join('')}
         </div>
 
-        <div class="filters">
-          <select id="filter-model" aria-label="筛选模型">
-            <option value="all" ${state.filters.model === 'all' ? 'selected' : ''}>全部模型</option>
-            ${(data.availableFilters?.models || [])
-              .map((m) => `<option value="${esc(m)}" ${state.filters.model === m ? 'selected' : ''}>${esc(m)}</option>`)
-              .join('')}
-          </select>
-          <select id="filter-workspace" aria-label="筛选工作区">
-            <option value="all" ${state.filters.workspace === 'all' ? 'selected' : ''}>全部工作区</option>
-            ${(data.availableFilters?.workspaces || [])
-              .map((w) => `<option value="${esc(w)}" ${state.filters.workspace === w ? 'selected' : ''}>${esc(w)}</option>`)
-              .join('')}
-          </select>
-          <label class="toggle-chip">
-            <input type="checkbox" id="filter-subagents" ${state.filters.includeSubagents ? 'checked' : ''}/>
-            <span>含子代理</span>
-          </label>
-          ${hasActiveFilter ? `<button class="btn btn-ghost" id="btn-clear-filters">清除筛选</button>` : ''}
-        </div>
+        ${
+          showFilterRail
+            ? `
+              <div class="filters">
+                <select id="filter-model" aria-label="筛选模型">
+                  <option value="all" ${state.filters.model === 'all' ? 'selected' : ''}>全部模型</option>
+                  ${(data.availableFilters?.models || [])
+                    .map((m) => `<option value="${esc(m)}" ${state.filters.model === m ? 'selected' : ''}>${esc(m)}</option>`)
+                    .join('')}
+                </select>
+                <select id="filter-workspace" aria-label="筛选工作区">
+                  <option value="all" ${state.filters.workspace === 'all' ? 'selected' : ''}>全部工作区</option>
+                  ${(data.availableFilters?.workspaces || [])
+                    .map((w) => `<option value="${esc(w)}" ${state.filters.workspace === w ? 'selected' : ''}>${esc(w)}</option>`)
+                    .join('')}
+                </select>
+                <label class="toggle-chip">
+                  <input type="checkbox" id="filter-subagents" ${state.filters.includeSubagents ? 'checked' : ''}/>
+                  <span>含子代理</span>
+                </label>
+                ${hasActiveFilter ? `<button class="btn btn-ghost" id="btn-clear-filters">清除筛选</button>` : ''}
+              </div>
+            `
+            : ''
+        }
       </div>
 
-      ${state.tab !== 'pricing' ? renderRecentDaysStrip(data) : ''}
+      ${showFilterRail ? renderRecentDaysStrip(data) : ''}
 
       ${bodyHtml}
     </div>
@@ -1875,6 +2534,111 @@ function bindEvents(data) {
   });
   document.getElementById('btn-save-pricing')?.addEventListener('click', () => savePricingDraft(false));
   document.getElementById('btn-reset-pricing')?.addEventListener('click', () => resetPricingToDefaults());
+
+  // Quota tab bindings
+  document.getElementById('btn-open-quota-reset')?.addEventListener('click', () => {
+    state.quotaConfirmReset = !state.quotaConfirmReset;
+    render();
+  });
+  document.getElementById('btn-cancel-reset')?.addEventListener('click', () => {
+    state.quotaConfirmReset = false;
+    state.quotaResetNote = '';
+    render();
+  });
+  document.getElementById('q-reset-note')?.addEventListener('input', (e) => {
+    state.quotaResetNote = e.target.value;
+  });
+  document.getElementById('btn-confirm-reset-archive')?.addEventListener('click', () => {
+    performQuotaReset({ archivePrevious: true, note: state.quotaResetNote });
+  });
+  document.getElementById('btn-confirm-reset-plain')?.addEventListener('click', () => {
+    performQuotaReset({ archivePrevious: false });
+  });
+
+  document.getElementById('btn-toggle-quota-settings')?.addEventListener('click', () => {
+    state.quotaShowSettings = !state.quotaShowSettings;
+    if (state.quotaShowSettings) syncQuotaDraftFromData(data);
+    render();
+  });
+  document.getElementById('btn-cancel-quota-cfg')?.addEventListener('click', () => {
+    state.quotaShowSettings = false;
+    syncQuotaDraftFromData(data);
+    render();
+  });
+  document.getElementById('btn-save-quota-cfg')?.addEventListener('click', () => saveQuotaConfigDraft());
+  document.getElementById('btn-toggle-quota-events')?.addEventListener('click', () => {
+    state.quotaShowEvents = !state.quotaShowEvents;
+    render();
+  });
+
+  document.getElementById('q-share-metric')?.addEventListener('change', (e) => {
+    state.quotaShareMetric = e.target.value;
+    render();
+  });
+  document.querySelectorAll('[data-quota-model-view]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.quotaModelView = el.dataset.quotaModelView;
+      render();
+    });
+  });
+
+  document.getElementById('q-label')?.addEventListener('input', (e) => {
+    if (state.quotaDraft) state.quotaDraft.label = e.target.value;
+  });
+  document.getElementById('q-reset-mode')?.addEventListener('change', (e) => {
+    if (state.quotaDraft) state.quotaDraft.resetMode = e.target.value;
+  });
+  document.getElementById('q-start-local')?.addEventListener('change', (e) => {
+    if (state.quotaDraft) state.quotaDraft.cycleStartLocal = e.target.value;
+  });
+  document.getElementById('q-budget-type')?.addEventListener('change', (e) => {
+    if (state.quotaDraft) {
+      state.quotaDraft.budgetType = e.target.value;
+      if (state.quotaDraft.budgetType === 'tokens' && !state.quotaDraft.budgetValue) state.quotaDraft.budgetValue = 100;
+      if (state.quotaDraft.budgetType === 'costUsd' && !state.quotaDraft.budgetValue) state.quotaDraft.budgetValue = 20;
+      render();
+    }
+  });
+  document.getElementById('q-budget-val')?.addEventListener('input', (e) => {
+    if (state.quotaDraft) state.quotaDraft.budgetValue = Number(e.target.value) || 0;
+  });
+  document.getElementById('q-auto-429')?.addEventListener('change', (e) => {
+    if (state.quotaDraft) state.quotaDraft.autoDetectQuotaReset = e.target.checked;
+  });
+  document.getElementById('q-include-subagents')?.addEventListener('change', (e) => {
+    if (state.quotaDraft) state.quotaDraft.includeSubagents = e.target.checked;
+  });
+
+  document.querySelectorAll('[data-quick-start]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.quotaDraft) return;
+      const now = new Date();
+      let target = now;
+      const kind = btn.dataset.quickStart;
+      if (kind === '5h') target = new Date(now.getTime() - 5 * 3600_000);
+      else if (kind === 'today') target = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      else if (kind === 'week') {
+        const day = now.getDay() || 7;
+        target = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (day - 1));
+      }
+      state.quotaDraft.cycleStartLocal = toDatetimeLocalValue(target.toISOString());
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-align-reset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const iso = btn.dataset.alignReset;
+      performQuotaReset({ archivePrevious: true, newStartAt: iso, note: '对齐日志 429 重置点' });
+    });
+  });
+
+  document.querySelectorAll('[data-delete-history]').forEach((btn) => {
+    btn.addEventListener('click', () => deleteQuotaHistory(btn.dataset.deleteHistory));
+  });
+  document.getElementById('btn-clear-quota-history')?.addEventListener('click', () => {
+    deleteQuotaHistory('__ALL__');
+  });
 
   bindChartTooltips(data);
 }
