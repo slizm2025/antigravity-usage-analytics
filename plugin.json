@@ -1,0 +1,12 @@
+{
+  "name": "usage-analytics",
+  "displayName": "Token Usage Analytics",
+  "description": "View local Antigravity token usage, prompt cache hit rates, cache savings, and estimated API-equivalent spend across models, workspaces, and conversations via an interactive dashboard.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Token 用量面板，查看最近 30 天的消耗与缓存命中率",
+    "统计我各个模型和工作区的 Token 使用量及预估消费",
+    "找出最近缓存命中率最低和消耗最高的几个会话"
+  ]
+}
